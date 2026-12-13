@@ -1,6 +1,6 @@
 # Architecture & Technical Design
 
-This document details every change in **Project-PerfectTouch**, why it exists, which upstream ChromiumOS `gestures` mechanism it corresponds to, and how universal changes are kept strictly separated from Chromebook- and Jinlon-specific changes.
+This document details every change in **libinput-crgestured**, why it exists, which upstream ChromiumOS `gestures` mechanism it corresponds to, and how universal changes are kept strictly separated from Chromebook- and Jinlon-specific changes.
 
 ---
 
@@ -107,7 +107,7 @@ These modifications apply to all multi-touch touchpads / clickpads handled by `l
 
 ## 4. Parameter Comparison Summary
 
-| Parameter | Stock `libinput 1.32.0` | Project-PerfectTouch | ChromiumOS `gestures` |
+| Parameter | Stock `libinput 1.32.0` | libinput-crgestured | ChromiumOS `gestures` |
 | :--- | :--- | :--- | :--- |
 | Gesture spacing bound | `35 × 25 mm` rect | `50 × 45 mm` ellipse | `50 × 45 mm` ellipse |
 | 2fg evaluation timeout | *(none)* | `150 ms` | `150 ms` |

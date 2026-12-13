@@ -55,7 +55,7 @@ To build **universal patches only** (excluding Chromebook and Jinlon patches):
 
 ```bash
 cd packaging/arch
-PERFECTTOUCH_SCOPE=universal makepkg -si
+CRGESTURED_SCOPE=universal makepkg -si
 ```
 
 Log out and back in (or restart your Wayland compositor / display manager) so the updated `libinput.so` is loaded.
@@ -69,13 +69,13 @@ git clone --branch 1.32.0 --depth 1 https://gitlab.freedesktop.org/libinput/libi
 cd libinput
 
 # Universal improvements (for any Linux laptop):
-patch -Np1 -i /path/to/Project-PerfectTouch/patches/universal/0001-touchpad-cros-gestures-and-palm.patch
+patch -Np1 -i /path/to/libinput-crgestured/patches/universal/0001-touchpad-cros-gestures-and-palm.patch
 
 # Optional — Chromebooks only (safe on all machines, gated by ModelChromebook=1):
-patch -Np1 -i /path/to/Project-PerfectTouch/patches/chromebook/0002-chromebook-disable-top-edge-palm.patch
+patch -Np1 -i /path/to/libinput-crgestured/patches/chromebook/0002-chromebook-disable-top-edge-palm.patch
 
 # Optional — HP Chromebook Elite c1030 (Jinlon) hardware quirk:
-patch -Np1 -i /path/to/Project-PerfectTouch/patches/devices/jinlon/0003-quirks-hp-chromebook-jinlon.patch
+patch -Np1 -i /path/to/libinput-crgestured/patches/devices/jinlon/0003-quirks-hp-chromebook-jinlon.patch
 
 meson setup build -Ddocumentation=false -Dtests=false
 meson compile -C build

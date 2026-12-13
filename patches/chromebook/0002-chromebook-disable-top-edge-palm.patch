@@ -1,4 +1,4 @@
-From: Project-PerfectTouch Contributors
+From: libinput-crgestured Contributors
 Subject: [PATCH 2/3] touchpad: disable top-edge palm zone on Chromebooks
 
 Disable the 5% upper-edge palm rejection zone on devices tagged with

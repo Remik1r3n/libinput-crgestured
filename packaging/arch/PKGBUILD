@@ -1,11 +1,11 @@
 # Based on Arch Linux official libinput 1.32.0-2 PKGBUILD
-# Applies Project-PerfectTouch ChromiumOS-inspired touchpad patches.
+# Applies libinput-crgestured ChromiumOS-inspired touchpad patches.
 #
 # Optional environment toggle:
-#   PERFECTTOUCH_SCOPE=all        (default) Universal + Chromebook + Jinlon patches
+#   CRGESTURED_SCOPE=all        (default) Universal + Chromebook + Jinlon patches
 #                                 (device patches are strictly hardware-gated and
 #                                  have no effect on non-Chromebook machines)
-#   PERFECTTOUCH_SCOPE=universal  Universal touchpad improvements only
+#   CRGESTURED_SCOPE=universal  Universal touchpad improvements only
 
 pkgbase=libinput
 pkgname=(
@@ -14,7 +14,7 @@ pkgname=(
 )
 pkgver=1.32.0
 pkgrel=2.2
-pkgdesc="Input device management and event handling library (with PerfectTouch touchpad patches)"
+pkgdesc="Input device management and event handling library (with libinput-crgestured touchpad patches)"
 url="https://wayland.freedesktop.org/libinput/doc/latest/"
 arch=(x86_64)
 license=(MIT)
@@ -50,7 +50,7 @@ b2sums=(
 prepare() {
   cd libinput
 
-  local _scope="${PERFECTTOUCH_SCOPE:-all}"
+  local _scope="${CRGESTURED_SCOPE:-all}"
   local _patch_root="$startdir/../../patches"
   local _patches=(
     "$_patch_root/universal/0001-touchpad-cros-gestures-and-palm.patch"
@@ -62,7 +62,7 @@ prepare() {
       "$_patch_root/devices/jinlon/0003-quirks-hp-chromebook-jinlon.patch"
     )
   elif [[ "$_scope" != "universal" ]]; then
-    echo "Unsupported PERFECTTOUCH_SCOPE='$_scope' (expected 'all' or 'universal')" >&2
+    echo "Unsupported CRGESTURED_SCOPE='$_scope' (expected 'all' or 'universal')" >&2
     return 1
   fi
 

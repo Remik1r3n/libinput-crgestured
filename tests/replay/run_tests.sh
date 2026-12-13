@@ -63,7 +63,7 @@ assert ($expr), f'got ptr_ev={ptr_ev} scr_ev={scr_ev} pinch={pinch} swipe={swipe
   fi
 }
 
-echo "Running Project-PerfectTouch replay regression suite..."
+echo "Running libinput-crgestured replay regression suite..."
 echo
 
 # Universal gesture, scroll, palm, thumb, and click-wiggle cases

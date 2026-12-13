@@ -1,4 +1,4 @@
-From: Project-PerfectTouch Contributors
+From: libinput-crgestured Contributors
 Subject: [PATCH 3/3] quirks: add HP Chromebook Elite c1030 (Jinlon) Elan touchpad
 
 Add hardware quirk entry for HP Chromebook Elite c1030 (board: Jinlon)
