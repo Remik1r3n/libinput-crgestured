@@ -1,0 +1,513 @@
+From: Project-PerfectTouch Contributors
+Subject: [PATCH 1/3] touchpad: port ChromiumOS gesture, scroll, palm, and click-wiggle logic
+
+Port key touchpad interaction behaviors from ChromiumOS gestures into
+libinput so two-finger scrolling, palm/thumb disambiguation, clickpads,
+and multi-finger swipes behave consistently and predictably across
+Linux touchpads:
+
+- Gesture spacing ellipse: replace the 35x25 mm rectangle with the
+  50x45 mm CloseEnoughToGesture ellipse for thumb/gesture classification.
+- Two-finger evaluation window: raise 2-finger move distance threshold
+  to 7.0 mm and defer thumb suppression inside the 50x45 mm ellipse
+  until the oldest finger has been down for 150 ms (evaluation_timeout_).
+- Scroll responsiveness: track the maximum active finger delta instead
+  of averaging (preventing slowdowns when one finger nears a bezel) and
+  emit the initial scroll frame immediately without discarding it.
+- Finger-count transitions: break out of HOLD / HOLD_AND_MOTION
+  immediately when additional fingers arrive, debounce finger leave for
+  200 ms (change_timeout_), and lower quick hold timeout to 30 ms.
+- 3/4-finger swipe responsiveness: trigger swipes once the leading
+  finger reaches 1.5 mm and the lagging finger moves >= 0.2x in the
+  same direction.
+- Tap timeout: align tap-to-click timeout with ChromiumOS (200 ms).
+- Click-wiggle suppression: pin fingers for 5.5 mm / 250 ms on clickpad
+  press and 5.5 mm / 75 ms on single-finger release, immediately
+  unpinning on post-click multi-finger gestures and keeping distance-
+  only pinning during multi-finger click-and-drag.
+- Near-edge two-finger gestures: release mutual PALM_EDGE deadlocks for
+  two fresh (<200 ms) touches inside the gesture ellipse that are at
+  least 4.0 mm apart (preserving split-palm and stale-palm rejection).
+
+Scope: Universal (all Linux touchpads / clickpads).
+Target: libinput 1.32.0
+---
+diff --git a/src/evdev-mt-touchpad-gestures.c b/src/evdev-mt-touchpad-gestures.c
+index ae42b51..f19493b 100644
+--- a/src/evdev-mt-touchpad-gestures.c
++++ b/src/evdev-mt-touchpad-gestures.c
+@@ -33,16 +33,26 @@ enum gesture_cancelled {
+ 	CANCEL_GESTURE = 1,
+ };
+ 
+-#define QUICK_GESTURE_HOLD_TIMEOUT usec_from_millis(40)
++/* ChromiumOS FlingStopFilterInterpreter::fling_stop_timeout_ (0.03s) */
++#define QUICK_GESTURE_HOLD_TIMEOUT usec_from_millis(30)
+ #define DEFAULT_GESTURE_HOLD_TIMEOUT usec_from_millis(180)
+ #define DEFAULT_GESTURE_SWITCH_TIMEOUT usec_from_millis(100)
++/* ChromiumOS ImmediateInterpreter::change_timeout_ (0.2s) on finger leave */
++#define GESTURE_FINGER_LEAVE_TIMEOUT usec_from_millis(200)
+ #define DEFAULT_GESTURE_SWIPE_TIMEOUT usec_from_millis(150)
+ #define DEFAULT_GESTURE_PINCH_TIMEOUT usec_from_millis(300)
+ #define DRAG_3FG_OR_SWIPE_TIMEOUT usec_from_millis(80)
++/* ChromiumOS ImmediateInterpreter::evaluation_timeout_ (0.15s) */
++#define GESTURE_2FG_EVALUATION_TIMEOUT usec_from_millis(150)
+ 
+ #define HOLD_AND_MOTION_THRESHOLD 0.5 /* mm */
+ #define PINCH_DISAMBIGUATION_MOVE_THRESHOLD 1.5 /* mm */
+ #define DRAG_3FG_OR_SWIPE_MOVE_THRESHOLD 5 /* mm */
++/* ChromiumOS ImmediateInterpreter::two_finger_move_distance_thresh_ (7.0mm) */
++#define GESTURE_2FG_MOVE_DISTANCE_THRESH 7.0 /* mm */
++/* ChromiumOS ImmediateInterpreter 3/4fg swipe thresholds (1.5mm / ratio 0.2) */
++#define GESTURE_MULTIFINGER_SWIPE_DIST_THRESH 1.5 /* mm */
++#define GESTURE_MULTIFINGER_SWIPE_DIST_RATIO 0.2
+ 
+ enum gesture_event {
+ 	GESTURE_EVENT_RESET,
+@@ -176,6 +186,38 @@ tp_get_average_touches_delta(struct tp_dispatch *tp)
+ 	return tp_get_touches_delta(tp, true);
+ }
+ 
++/* ChromiumOS ScrollManager::FillResultScroll (src/immediate_interpreter.cc:270):
++ * Use the delta of the active touch with the largest magnitude instead of
++ * averaging across scrolling fingers, so scrolling speed stays linear even
++ * if one finger reaches a bezel or pauses slightly.
++ */
++static struct device_float_coords
++tp_get_max_touch_delta(struct tp_dispatch *tp)
++{
++	struct tp_touch *t;
++	unsigned int i;
++	double max_mag_sq = 0.0;
++	struct device_float_coords delta = { 0.0, 0.0 };
++
++	for (i = 0; i < tp->num_slots; i++) {
++		t = &tp->touches[i];
++
++		if (!tp_touch_active_for_gesture(tp, t) || !t->dirty)
++			continue;
++
++		struct device_coords d = tp_get_delta(t);
++		double mag_sq = (double)d.x * d.x + (double)d.y * d.y;
++
++		if (mag_sq > max_mag_sq) {
++			max_mag_sq = mag_sq;
++			delta.x = d.x;
++			delta.y = d.y;
++		}
++	}
++
++	return delta;
++}
++
+ static struct device_float_coords
+ tp_get_raw_pointer_motion(struct tp_dispatch *tp)
+ {
+@@ -1415,6 +1457,8 @@ tp_gesture_detect_motion_gestures(struct tp_dispatch *tp, usec_t time)
+ 	/* Need more margin for error when there are more fingers */
+ 	max_move += 2.0 * (tp->gesture.finger_count - 2);
+ 	min_move += 0.5 * (tp->gesture.finger_count - 2);
++	if (tp->gesture.finger_count == 2)
++		max_move = GESTURE_2FG_MOVE_DISTANCE_THRESH;
+ 
+ 	second_moved = tp_gesture_mm_moved(tp, second);
+ 	second_mm = hypot(second_moved.x, second_moved.y);
+@@ -1480,6 +1524,25 @@ tp_gesture_detect_motion_gestures(struct tp_dispatch *tp, usec_t time)
+ 		 * more thumb motion on >2 finger gestures during detection.
+ 		 */
+ 		if (tp->thumb.detect_thumbs && thumb_mm < min_move) {
++			if (tp->gesture.finger_count == 2) {
++				/* ChromiumOS ImmediateInterpreter (src/immediate_interpreter.cc:1684):
++				 * Two fingers close enough to gesture (50x45mm ellipse,
++				 * Metrics::CloseEnoughToGesture) that haven't scrolled yet may be
++				 * ambiguous/staggered; only suppress the slower finger once the
++				 * oldest finger has been down for evaluation_timeout_ (150ms).
++				 */
++				usec_t oldest =
++					usec_cmp(first->initial_time,
++						 second->initial_time) < 0 ?
++						first->initial_time :
++						second->initial_time;
++
++				if (tp_touches_close_enough_to_gesture(distance_mm) &&
++				    usec_cmp(time,
++					     usec_add(oldest,
++						      GESTURE_2FG_EVALUATION_TIMEOUT)) < 0)
++					return;
++			}
+ 			tp_thumb_suppress(tp, thumb);
+ 			tp_gesture_cancel(tp, time);
+ 			return;
+@@ -1505,6 +1568,39 @@ tp_gesture_detect_motion_gestures(struct tp_dispatch *tp, usec_t time)
+ 		}
+ 	}
+ 
++	/* ChromiumOS ImmediateInterpreter::GetMultiFingerGestureType
++	 * (src/immediate_interpreter.cc:873-884, 2407):
++	 * For 3/4-finger gestures, trigger swipe as soon as the leading finger
++	 * reaches 1.5mm and the lagging finger has moved at least 0.2x that
++	 * distance in the same direction.
++	 */
++	if (tp->gesture.finger_count >= 3 && tp->gesture.finger_count <= 4) {
++		double lead_mm = max(first_mm, second_mm);
++		double lag_mm = min(first_mm, second_mm);
++
++		if (lead_mm >= GESTURE_MULTIFINGER_SWIPE_DIST_THRESH &&
++		    lag_mm >= GESTURE_MULTIFINGER_SWIPE_DIST_RATIO * lead_mm) {
++			dir1 = tp_gesture_get_direction(tp, first);
++			dir2 = tp_gesture_get_direction(tp, second);
++			if (tp_gesture_same_directions(dir1, dir2)) {
++				if (tp->drag_3fg.nfingers == tp->gesture.finger_count) {
++					tp_gesture_handle_event(
++						tp,
++						GESTURE_EVENT_3FG_DRAG_OR_SWIPE_START,
++						time);
++					return;
++				}
++				if (tp->gesture.enabled) {
++					tp_gesture_handle_event(
++						tp,
++						GESTURE_EVENT_SWIPE_START,
++						time);
++					return;
++				}
++			}
++		}
++	}
++
+ 	/* If either touch is still below the min_move threshold, we can't
+ 	 * tell what kind of gesture this is.
+ 	 */
+@@ -1691,7 +1787,7 @@ tp_gesture_handle_state_scroll_start(struct tp_dispatch *tp, usec_t time)
+ 		return;
+ 	}
+ 
+-	raw = tp_get_average_touches_delta(tp);
++	raw = tp_get_max_touch_delta(tp);
+ 
+ 	/* scroll is not accelerated by default */
+ 	delta = tp_filter_scroll(tp, &raw, time);
+@@ -1701,6 +1797,14 @@ tp_gesture_handle_state_scroll_start(struct tp_dispatch *tp, usec_t time)
+ 
+ 	tp_gesture_init_scroll(tp);
+ 	tp->gesture.state = GESTURE_STATE_SCROLL;
++	/* Match ChromiumOS ImmediateInterpreter::FillResultGesture: emit the
++	 * initial scroll frame immediately instead of discarding its delta.
++	 */
++	tp_gesture_apply_scroll_constraints(tp, &raw, &delta, time);
++	evdev_post_scroll(tp->device,
++			  time,
++			  LIBINPUT_POINTER_AXIS_SOURCE_FINGER,
++			  &delta);
+ }
+ 
+ static void
+@@ -1723,7 +1827,7 @@ tp_gesture_handle_state_scroll(struct tp_dispatch *tp, usec_t time)
+ 		return;
+ 	}
+ 
+-	raw = tp_get_average_touches_delta(tp);
++	raw = tp_get_max_touch_delta(tp);
+ 
+ 	/* scroll is not accelerated by default */
+ 	delta = tp_filter_scroll(tp, &raw, time);
+@@ -2262,12 +2366,28 @@ tp_gesture_update_finger_state(struct tp_dispatch *tp, usec_t time)
+ 			    tp->gesture.state == GESTURE_STATE_POINTER_MOTION) {
+ 				tp_gesture_handle_event(tp, GESTURE_EVENT_RESET, time);
+ 			}
++			/* Immediately break out of HOLD / HOLD_AND_MOTION when
++			 * additional fingers arrive (ChromiumOS ImmediateInterpreter
++			 * only debounces finger leave via change_timeout_, never
++			 * finger arrival).
++			 */
++		} else if (active_touches > tp->gesture.finger_count &&
++			   (tp->gesture.state == GESTURE_STATE_HOLD ||
++			    tp->gesture.state == GESTURE_STATE_HOLD_AND_MOTION)) {
++			tp_gesture_cancel(tp, time);
++			tp->gesture.finger_count = active_touches;
++			tp->gesture.finger_count_pending = 0;
++			libinput_timer_cancel(&tp->gesture.finger_count_switch_timer);
+ 			/* Else debounce finger changes */
+ 		} else if (active_touches != tp->gesture.finger_count_pending) {
++			usec_t timeout = active_touches < tp->gesture.finger_count ?
++				GESTURE_FINGER_LEAVE_TIMEOUT :
++				DEFAULT_GESTURE_SWITCH_TIMEOUT;
++
+ 			tp->gesture.finger_count_pending = active_touches;
+ 			libinput_timer_set(
+ 				&tp->gesture.finger_count_switch_timer,
+-				usec_add(time, DEFAULT_GESTURE_SWITCH_TIMEOUT));
++				usec_add(time, timeout));
+ 		}
+ 	} else {
+ 		tp->gesture.finger_count_pending = 0;
+diff --git a/src/evdev-mt-touchpad-tap.c b/src/evdev-mt-touchpad-tap.c
+index 565f291..83a9994 100644
+--- a/src/evdev-mt-touchpad-tap.c
++++ b/src/evdev-mt-touchpad-tap.c
+@@ -29,7 +29,8 @@
+ 
+ #include "evdev-mt-touchpad.h"
+ 
+-#define DEFAULT_TAP_TIMEOUT_PERIOD usec_from_millis(180)
++/* ChromiumOS TapToClickManager::tap_timeout_ (0.2s) */
++#define DEFAULT_TAP_TIMEOUT_PERIOD usec_from_millis(200)
+ #define DEFAULT_DRAG_TIMEOUT_PERIOD_BASE usec_from_millis(160)
+ #define DEFAULT_DRAG_TIMEOUT_PERIOD_PERFINGER usec_from_millis(20)
+ #define DEFAULT_DRAGLOCK_TIMEOUT_PERIOD usec_from_millis(300)
+diff --git a/src/evdev-mt-touchpad-thumb.c b/src/evdev-mt-touchpad-thumb.c
+index 876fe80..34ef95f 100644
+--- a/src/evdev-mt-touchpad-thumb.c
++++ b/src/evdev-mt-touchpad-thumb.c
+@@ -26,9 +26,6 @@
+ 
+ #include "evdev-mt-touchpad.h"
+ 
+-/* distance between fingers to assume it is not a scroll */
+-#define SCROLL_MM_X 35
+-#define SCROLL_MM_Y 25
+ #define THUMB_TIMEOUT usec_from_millis(100)
+ 
+ static inline const char *
+@@ -305,11 +302,14 @@ tp_thumb_update_multifinger(struct tp_dispatch *tp)
+ 	 * a new touch arrives, mark it as a thumb if it doesn't qualify as a
+ 	 * 2-finger scroll. Also account for a thumb dropping onto the touchpad
+ 	 * while scrolling or swiping.
++	 *
++	 * Use ChromiumOS Metrics::CloseEnoughToGesture (50x45mm ellipse) to
++	 * match ChromeOS TwoFingersGesturing() spacing.
+ 	 */
+ 	if (newest && tp->thumb.state == THUMB_STATE_FINGER && tp->nfingers_down >= 2 &&
+ 	    speed_exceeded_count > 5 &&
+ 	    (tp->scroll.method != LIBINPUT_CONFIG_SCROLL_2FG ||
+-	     (mm.x > SCROLL_MM_X || mm.y > SCROLL_MM_Y))) {
++	     !tp_touches_close_enough_to_gesture(mm))) {
+ 		evdev_log_debug(tp->device,
+ 				"touch %d is speed-based thumb\n",
+ 				newest->index);
+@@ -320,12 +320,12 @@ tp_thumb_update_multifinger(struct tp_dispatch *tp)
+ 	/* Contextual thumb detection: When a new touch arrives, check the
+ 	 * timing and position of the two lowest touches.
+ 	 *
+-	 * If both touches are very close, regardless of timing, and no matter
+-	 * their absolute position on the touchpad, count them both as live
+-	 * to support responsive two-finger scrolling.
++	 * If both touches lie within ChromiumOS CloseEnoughToGesture (50x45mm
++	 * ellipse), regardless of timing and position on the touchpad, count
++	 * them both as live to support responsive two-finger scrolling.
+ 	 */
+ 
+-	if (mm.x < SCROLL_MM_X && mm.y < SCROLL_MM_Y) {
++	if (tp_touches_close_enough_to_gesture(mm)) {
+ 		tp_thumb_lift(tp);
+ 		return;
+ 	}
+@@ -346,19 +346,14 @@ tp_thumb_update_multifinger(struct tp_dispatch *tp)
+ 		}
+ 	}
+ 
+-	/* If we're past the THUMB_TIMEOUT, and the touches are relatively far
+-	 * apart, then the new touch is unlikely to be a tap or clickfinger.
+-	 * Proceed with pre-1.14.901 thumb detection.
++	/* We're past the THUMB_TIMEOUT and the touches are outside the
++	 * 50x45mm gesture ellipse, so the lower touch is unlikely to be a tap,
++	 * clickfinger, or 2-finger scroll. Proceed with thumb detection.
+ 	 */
+-
+-	if (mm.y > SCROLL_MM_Y) {
+-		if (tp->thumb.pinch_eligible)
+-			tp_thumb_pinch(tp, first);
+-		else
+-			tp_thumb_suppress(tp, first);
+-	} else {
+-		tp_thumb_lift(tp);
+-	}
++	if (tp->thumb.pinch_eligible)
++		tp_thumb_pinch(tp, first);
++	else
++		tp_thumb_suppress(tp, first);
+ }
+ 
+ void
+diff --git a/src/evdev-mt-touchpad.c b/src/evdev-mt-touchpad.c
+index 81b803d..6376da1 100644
+--- a/src/evdev-mt-touchpad.c
++++ b/src/evdev-mt-touchpad.c
+@@ -750,8 +750,16 @@ tp_process_msc(struct tp_dispatch *tp, const struct evdev_event *e, usec_t time)
+ 	tp->queued |= TOUCHPAD_EVENT_TIMESTAMP;
+ }
+ 
++/* ChromiumOS ClickWiggleFilterInterpreter (src/click_wiggle_filter_interpreter.cc):
++ * wiggle_max_dist_ = 5.5mm, wiggle_button_down_timeout_ = 0.25s,
++ * wiggle_suppress_timeout_ = 0.075s.
++ */
++#define CLICK_WIGGLE_MAX_DIST 5.5 /* mm */
++#define CLICK_WIGGLE_BUTTON_DOWN_TIMEOUT usec_from_millis(250)
++#define CLICK_WIGGLE_RELEASE_TIMEOUT usec_from_millis(75)
++
+ static void
+-tp_unpin_finger(const struct tp_dispatch *tp, struct tp_touch *t)
++tp_unpin_finger(const struct tp_dispatch *tp, struct tp_touch *t, usec_t time)
+ {
+ 	struct phys_coords mm;
+ 	struct device_coords delta;
+@@ -759,26 +767,42 @@ tp_unpin_finger(const struct tp_dispatch *tp, struct tp_touch *t)
+ 	if (!t->pinned.is_pinned)
+ 		return;
+ 
++	/* Never let a post-click release pin block an immediate multi-finger
++	 * gesture such as two-finger scrolling.
++	 */
++	if (tp->buttons.state == 0 && tp->nfingers_down >= 2) {
++		t->pinned.is_pinned = false;
++		return;
++	}
++
+ 	delta.x = abs(t->point.x - t->pinned.center.x);
+ 	delta.y = abs(t->point.y - t->pinned.center.y);
+ 
+ 	mm = evdev_device_unit_delta_to_mm(tp->device, &delta);
+ 
+-	/* 1.5mm movement -> unpin */
+-	if (hypot(mm.x, mm.y) >= 1.5) {
++	/* While holding a physical button with multiple fingers down (e.g.
++	 * thumb click-and-drag), keep the clicking finger pinned by distance
++	 * only so micro-wobbles never inject into the dragging finger.
++	 */
++	if (hypot(mm.x, mm.y) >= CLICK_WIGGLE_MAX_DIST ||
++	    ((tp->buttons.state == 0 || tp->nfingers_down <= 1) &&
++	     usec_cmp(time, t->pinned.timeout) >= 0)) {
+ 		t->pinned.is_pinned = false;
+ 		return;
+ 	}
+ }
+ 
+ static void
+-tp_pin_fingers(struct tp_dispatch *tp)
++tp_pin_fingers(struct tp_dispatch *tp, usec_t time, usec_t timeout)
+ {
+ 	struct tp_touch *t;
+ 
+ 	tp_for_each_touch(tp, t) {
++		if (t->state != TOUCH_BEGIN && t->state != TOUCH_UPDATE)
++			continue;
+ 		t->pinned.is_pinned = true;
+ 		t->pinned.center = t->point;
++		t->pinned.timeout = usec_add(time, timeout);
+ 	}
+ }
+ 
+@@ -959,6 +983,39 @@ tp_palm_detect_multifinger(struct tp_dispatch *tp, struct tp_touch *t, usec_t ti
+ 		if (tp_touch_active(tp, other) && other->palm.state == PALM_NONE) {
+ 			return true;
+ 		}
++
++		/* ChromiumOS PalmClassifyingFilterInterpreter::FingerNearOtherFinger
++		 * (src/palm_classifying_filter_interpreter.cc:133, palm_split_max_distance_ = 4.0mm)
++		 * + Metrics::CloseEnoughToGesture (src/finger_metrics.cc:60, H=50mm, V=45mm):
++		 * Two recently landed edge touches close enough to gesture (and
++		 * >= 4mm apart so they are not a single split palm) should both be
++		 * released from PALM_EDGE instead of deadlocking each other. Stale
++		 * resting palms (>200ms) remain locked.
++		 */
++		if ((t->palm.state == PALM_NONE ||
++		     (t->palm.state == PALM_EDGE &&
++		      usec_cmp(time,
++			       usec_add(t->palm.time,
++					usec_from_millis(200))) < 0)) &&
++		    other->palm.state == PALM_EDGE &&
++		    (other->state == TOUCH_BEGIN || other->state == TOUCH_UPDATE) &&
++		    usec_cmp(time,
++			     usec_add(other->palm.time,
++				      usec_from_millis(200))) < 0) {
++			struct device_coords delta;
++			struct phys_coords mm;
++			double dist_sq;
++
++			delta.x = abs(t->point.x - other->point.x);
++			delta.y = abs(t->point.y - other->point.y);
++			mm = evdev_device_unit_delta_to_mm(tp->device, &delta);
++			dist_sq = mm.x * mm.x + mm.y * mm.y;
++			if (tp_touches_close_enough_to_gesture(mm) &&
++			    dist_sq >= 4.0 * 4.0) {
++				other->palm.state = PALM_NONE;
++				return true;
++			}
++		}
+ 	}
+ 
+ 	return false;
+@@ -1655,6 +1712,8 @@ tp_process_state(struct tp_dispatch *tp, usec_t time)
+ 			t->quirks.reset_motion_history = false;
+ 		}
+ 
++		tp_unpin_finger(tp, t, time);
++
+ 		if (!t->dirty) {
+ 			/* A non-dirty touch must be below the speed limit */
+ 			if (t->speed.exceeded_count > 0)
+@@ -1724,8 +1783,6 @@ tp_process_state(struct tp_dispatch *tp, usec_t time)
+ 
+ 		tp_calculate_motion_speed(tp, t, time);
+ 
+-		tp_unpin_finger(tp, t);
+-
+ 		if (t->state == TOUCH_BEGIN) {
+ 			have_new_touch = true;
+ 			restart_filter = true;
+@@ -1743,13 +1800,18 @@ tp_process_state(struct tp_dispatch *tp, usec_t time)
+ 	tp_circular_scroll_handle_state(tp, time);
+ 
+ 	/*
+-	 * We have a physical button down event on a clickpad. To avoid
+-	 * spurious pointer moves by the clicking finger we pin all fingers.
+-	 * We unpin fingers when they move more then a certain threshold to
+-	 * to allow drag and drop.
++	 * We have a physical button down/up event on a clickpad. To avoid
++	 * spurious pointer moves by the clicking finger, pin all fingers
++	 * matching ChromiumOS ClickWiggleFilterInterpreter (250ms/5.5mm on press,
++	 * 75ms/5.5mm on release).
+ 	 */
+-	if ((tp->queued & TOUCHPAD_EVENT_BUTTON_PRESS) && tp->buttons.is_clickpad)
+-		tp_pin_fingers(tp);
++	if (tp->buttons.is_clickpad) {
++		if (tp->queued & TOUCHPAD_EVENT_BUTTON_PRESS)
++			tp_pin_fingers(tp, time, CLICK_WIGGLE_BUTTON_DOWN_TIMEOUT);
++		else if ((tp->queued & TOUCHPAD_EVENT_BUTTON_RELEASE) &&
++			 tp->nfingers_down == 1)
++			tp_pin_fingers(tp, time, CLICK_WIGGLE_RELEASE_TIMEOUT);
++	}
+ 
+ 	tp_gesture_update_finger_state(tp, time);
+ }
+diff --git a/src/evdev-mt-touchpad.h b/src/evdev-mt-touchpad.h
+index 48375b7..85aa494 100644
+--- a/src/evdev-mt-touchpad.h
++++ b/src/evdev-mt-touchpad.h
+@@ -244,6 +244,7 @@ struct tp_touch {
+ 	struct {
+ 		bool is_pinned;
+ 		struct device_coords center;
++		usec_t timeout;
+ 	} pinned;
+ 
+ 	/* Software-button state and timeout if applicable */
+@@ -841,4 +842,18 @@ tp_thumb_get_touch(struct tp_dispatch *tp);
+ void
+ tp_3fg_drag_apply_config(struct evdev_device *device);
+ 
++/* ChromiumOS Metrics::CloseEnoughToGesture (src/finger_metrics.cc:22, 60):
++ * Two touches are close enough to gesture if they lie inside an ellipse
++ * with horizontal semi-axis 50mm and vertical semi-axis 45mm.
++ */
++static inline bool
++tp_touches_close_enough_to_gesture(struct phys_coords mm)
++{
++	const double horiz_sq = 50.0 * 50.0;
++	const double vert_sq = 45.0 * 45.0;
++
++	return (vert_sq * mm.x * mm.x + horiz_sq * mm.y * mm.y) <
++	       (vert_sq * horiz_sq);
++}
++
+ #endif

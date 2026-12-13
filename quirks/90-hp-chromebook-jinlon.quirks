@@ -1,0 +1,11 @@
+# Standalone libinput quirk override for HP Chromebook Elite c1030 (Jinlon).
+# Install to /etc/libinput/local-overrides.quirks if you are using stock libinput
+# or only applying patches/universal/ without patches/devices/jinlon/.
+
+[HP Chromebook Elite c1030]
+MatchUdevType=touchpad
+MatchName=Elan Touchpad
+MatchDMIModalias=dmi:*svnGoogle:*pnJinlon:*
+ModelChromebook=1
+AttrPressureRange=none
+AttrPalmPressureThreshold=64

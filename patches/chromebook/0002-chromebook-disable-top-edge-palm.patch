@@ -1,0 +1,29 @@
+From: Project-PerfectTouch Contributors
+Subject: [PATCH 2/3] touchpad: disable top-edge palm zone on Chromebooks
+
+Disable the 5% upper-edge palm rejection zone on devices tagged with
+ModelChromebook=1, matching ChromiumOS
+PalmClassifyingFilterInterpreter::filter_top_edge_ = false.
+
+Scope: Chromebooks only (strictly gated by QUIRK_MODEL_CHROMEBOOK;
+no effect on non-Chromebook laptops).
+Target: libinput 1.32.0
+---
+diff --git a/src/evdev-mt-touchpad.c b/src/evdev-mt-touchpad.c
+index 81b803d..6376da1 100644
+--- a/src/evdev-mt-touchpad.c
++++ b/src/evdev-mt-touchpad.c
+@@ -3516,8 +3578,11 @@ tp_init_palmdetect_edge(struct tp_dispatch *tp, struct evdev_device *device)
+ 	edges = evdev_device_mm_to_units(device, &mm);
+ 	tp->palm.right_edge = edges.x;
+ 
+-	if (!tp->buttons.has_topbuttons && height > 55) {
+-		/* top edge is 5% of the height */
++	if (!tp->buttons.has_topbuttons && height > 55 &&
++	    !evdev_device_has_model_quirk(device, QUIRK_MODEL_CHROMEBOOK)) {
++		/* top edge is 5% of the height; disabled on Chromebooks to
++		 * match ChromiumOS PalmClassifyingFilterInterpreter::filter_top_edge_ = false
++		 */
+ 		mm.y = height * 0.05;
+ 		edges = evdev_device_mm_to_units(device, &mm);
+ 		tp->palm.upper_edge = edges.y;

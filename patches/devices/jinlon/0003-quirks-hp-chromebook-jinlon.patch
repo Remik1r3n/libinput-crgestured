@@ -1,0 +1,33 @@
+From: Project-PerfectTouch Contributors
+Subject: [PATCH 3/3] quirks: add HP Chromebook Elite c1030 (Jinlon) Elan touchpad
+
+Add hardware quirk entry for HP Chromebook Elite c1030 (board: Jinlon)
+with Elan I2C touchpad (04f3:00ac):
+- ModelChromebook=1
+- AttrPressureRange=none (disables generic Elantech 10:8 pressure
+  thresholds that drop light touches during two-finger scrolling)
+- AttrPalmPressureThreshold=64 (calibrated for Jinlon's Elan sensor)
+
+Scope: HP Chromebook Elite c1030 (Jinlon) only (matched via DMI
+modalias dmi:*svnGoogle:*pnJinlon:*).
+Target: libinput 1.32.0
+---
+diff --git a/quirks/50-system-google.quirks b/quirks/50-system-google.quirks
+index b5ba279..1da773e 100644
+--- a/quirks/50-system-google.quirks
++++ b/quirks/50-system-google.quirks
+@@ -136,6 +136,14 @@ AttrPressureRange=1:0
+ AttrThumbPressureThreshold=25
+ AttrPalmPressureThreshold=0
+ 
++[HP Chromebook Elite c1030]
++MatchUdevType=touchpad
++MatchName=Elan Touchpad
++MatchDMIModalias=dmi:*svnGoogle:*pnJinlon:*
++ModelChromebook=1
++AttrPressureRange=none
++AttrPalmPressureThreshold=64
++
+ [Google Chromebook Krane]
+ MatchUdevType=touchpad
+ MatchName=Google Inc. Hammer

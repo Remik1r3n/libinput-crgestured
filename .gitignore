@@ -1,0 +1,22 @@
+# Unpublished local work-in-progress
+.wip/
+
+# Arch makepkg build artifacts
+packaging/arch/src/
+packaging/arch/pkg/
+packaging/arch/libinput/
+packaging/arch/*.pkg.tar.*
+packaging/arch/*.log
+
+# Replay harness build outputs & ad-hoc captures
+tests/replay/replay_harness
+tests/replay/libreplay_shim.so
+*.log
+*.yml
+
+# Editor / OS clutter
+*.swp
+*.swo
+*~
+.DS_Store
+__pycache__/
