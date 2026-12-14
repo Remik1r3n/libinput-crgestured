@@ -20,3 +20,5 @@ tests/replay/libreplay_shim.so
 *~
 .DS_Store
 __pycache__/
+
+upstream/

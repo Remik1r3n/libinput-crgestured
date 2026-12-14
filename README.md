@@ -118,6 +118,7 @@ REPLAY_DEV_NODE=/dev/input/eventX make -C tests/replay test
 
 - [`docs/architecture.md`](docs/architecture.md) — Detailed technical breakdown of every patch hunk, ChromiumOS reference parameters, and safety invariants.
 - [`docs/porting-and-upstreaming.md`](docs/porting-and-upstreaming.md) — Rebasing onto newer `libinput` releases, non-Arch packaging tips, and upstreaming notes.
+- [`docs/libgestures-future-ports.md`](docs/libgestures-future-ports.md) — Gap analysis of unported `libgestures` mechanisms and what is worth porting next.
 
 ## Repository Layout
 
